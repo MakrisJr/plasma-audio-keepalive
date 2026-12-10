@@ -14,7 +14,10 @@ systemctl --user disable --now audio-keepalive.service 2>/dev/null || true
 rm -f "$unit_dir/audio-keepalive.service" "$HOME/.local/bin/audio-keepalive"
 systemctl --user daemon-reload
 
-kpackagetool6 -t Plasma/Applet -r io.github.makrisjr.audiokeepalive 2>/dev/null || true
-
-echo "Uninstalled. Restart Plasma to drop the widget from memory:"
-echo "  systemctl --user restart plasma-plasmashell"
+if command -v kpackagetool6 >/dev/null 2>&1; then
+    kpackagetool6 -t Plasma/Applet -r io.github.makrisjr.audiokeepalive 2>/dev/null || true
+    echo "Uninstalled. Restart Plasma to drop the widget from memory:"
+    echo "  systemctl --user restart plasma-plasmashell"
+else
+    echo "Uninstalled."
+fi

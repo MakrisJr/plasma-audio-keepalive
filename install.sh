@@ -3,7 +3,9 @@
 # SPDX-License-Identifier: GPL-3.0-only
 #
 # Installs (or upgrades) Audio Keep-Alive for the current user from this
-# checkout: the helper, its systemd user service and the widget.
+# checkout: the helper, its systemd user service and, on KDE Plasma, the
+# widget. Without Plasma (GNOME, other desktops) the helper and service are
+# installed on their own and are controlled with the audio-keepalive command.
 # Plasma caches widget code, so after an upgrade restart Plasma to see changes:
 #   systemctl --user restart plasma-plasmashell
 
@@ -12,12 +14,12 @@ set -eu
 cd "$(dirname "$0")"
 
 missing=""
-for tool in python3 ffmpeg pw-cat pactl systemctl kpackagetool6; do
+for tool in python3 ffmpeg pw-cat pactl systemctl; do
     command -v "$tool" >/dev/null 2>&1 || missing="$missing $tool"
 done
 if [ -n "$missing" ]; then
     echo "Missing:$missing" >&2
-    echo "Install them first (ffmpeg, pipewire, libpulse/pipewire-pulse, plasma)." >&2
+    echo "Install them first (ffmpeg, pipewire, libpulse/pipewire-pulse)." >&2
     exit 1
 fi
 
@@ -40,14 +42,19 @@ systemctl --user daemon-reload
 # A running service picks up a new helper on restart.
 systemctl --user try-restart audio-keepalive.service || true
 
-if kpackagetool6 -t Plasma/Applet -s io.github.makrisjr.audiokeepalive >/dev/null 2>&1; then
-    kpackagetool6 -t Plasma/Applet -u package
+if command -v kpackagetool6 >/dev/null 2>&1; then
+    if kpackagetool6 -t Plasma/Applet -s io.github.makrisjr.audiokeepalive >/dev/null 2>&1; then
+        kpackagetool6 -t Plasma/Applet -u package
+    else
+        kpackagetool6 -t Plasma/Applet -i package
+    fi
+    echo
+    echo "Installed. Add \"Audio Keep-Alive\" to your panel or enable it in"
+    echo "System Tray Settings > Entries, or from a terminal:"
 else
-    kpackagetool6 -t Plasma/Applet -i package
+    echo
+    echo "Installed the helper and its service. KDE Plasma 6 (kpackagetool6)"
+    echo "wasn't found, so the widget was skipped. Control it from a terminal:"
 fi
-
-echo
-echo "Installed. Add \"Audio Keep-Alive\" to your panel or enable it in"
-echo "System Tray Settings > Entries, or from a terminal:"
 echo "  audio-keepalive enable"
 echo "  audio-keepalive status"

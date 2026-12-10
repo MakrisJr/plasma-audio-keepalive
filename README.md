@@ -89,6 +89,11 @@ This installs:
 
 To remove it all: `./uninstall.sh`.
 
+**Not on Plasma?** On GNOME or another desktop with PipeWire, `install.sh`
+installs the helper and its service and skips the widget; turn it on and
+off [from a terminal](#from-a-terminal) instead. Plasma isn't required then,
+only PipeWire (with `pipewire-pulse`), `ffmpeg`, `python3` and systemd.
+
 ## From a terminal
 
 Everything the widget does is also available from the command line, so it
