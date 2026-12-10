@@ -1,0 +1,22 @@
+{
+    "KPackageStructure": "Plasma/Applet",
+    "KPlugin": {
+        "Authors": [
+            {
+                "Name": "MakrisJr"
+            }
+        ],
+        "BugReportUrl": "https://github.com/MakrisJr/plasma-audio-keepalive/issues",
+        "Category": "Multimedia",
+        "Description": "Keeps headsets and speakers that sleep during silence awake, so they don't cut off the start of sounds",
+        "Icon": "audio-headphones",
+        "Id": "io.github.makrisjr.audiokeepalive",
+        "License": "GPL-3.0",
+        "Name": "Audio Keep-Alive",
+        "Version": "1.0.0",
+        "Website": "https://github.com/MakrisJr/plasma-audio-keepalive"
+    },
+    "X-Plasma-API-Minimum-Version": "6.0",
+    "X-Plasma-NotificationArea": "true",
+    "X-Plasma-NotificationAreaCategory": "Hardware"
+}

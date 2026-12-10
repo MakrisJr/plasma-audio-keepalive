@@ -1,0 +1,271 @@
+#!/usr/bin/env python3
+# SPDX-FileCopyrightText: 2026 MakrisJr
+# SPDX-License-Identifier: GPL-3.0-only
+"""Keep the default audio output awake by playing faint noise to it.
+
+Some headsets, wireless dongles and HDMI speakers mute themselves during
+silence and take ~0.5-1s to wake up, cutting off the start of the next sound
+(e.g. the first word someone says on a voice call). A constant, very faint
+noise stream keeps them awake.
+
+The noise is one stream with no fixed output, so it plays on the default
+output and WirePlumber moves it whenever the default changes. It runs as the
+systemd user service audio-keepalive.service, so being on or off survives
+logout/reboot.
+
+Commands:
+  status            JSON: on/off, health, level, current default output
+  enable            start now and on every login
+  disable           stop now and on every login
+  set-level <pct>   noise level, 100 = default; restarts the noise if on
+  run               (used by the service) play the noise
+"""
+
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import time
+
+UNIT = "audio-keepalive.service"
+APP_ID = "io.github.makrisjr.audiokeepalive"
+# Noise amplitude at level 100%: faint pink noise at this amplitude was enough
+# to keep a Jabra Link 390 awake. PipeWire's dither.noise (a few LSBs) was not.
+BASE_AMPLITUDE = 0.0003
+DEFAULT_LEVEL = 100
+MIN_LEVEL, MAX_LEVEL = 10, 500
+RATE, CHANNELS = 48000, 2
+# The service counts as "failing" after this many automatic restarts, while
+# it's waiting to restart again or hasn't stayed up this long since the last.
+FAILING_RESTARTS = 2
+STEADY_AFTER_SECONDS = 30
+
+CONFIG_PATH = os.path.join(
+    os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"),
+    "audio-keepalive.json",
+)
+
+
+def systemctl(*args: str) -> subprocess.CompletedProcess:
+    return subprocess.run(["systemctl", "--user", *args], capture_output=True, text=True)
+
+
+def pactl_json(*args: str):
+    res = subprocess.run(["pactl", "-f", "json", *args], capture_output=True, text=True)
+    if res.returncode != 0:
+        return []
+    try:
+        return json.loads(res.stdout)
+    except ValueError:
+        return []
+
+
+# --- config ------------------------------------------------------------------
+
+def load_config() -> dict:
+    try:
+        with open(CONFIG_PATH) as f:
+            cfg = json.load(f)
+        return cfg if isinstance(cfg, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_config(cfg: dict) -> None:
+    os.makedirs(os.path.dirname(CONFIG_PATH), exist_ok=True)
+    tmp = CONFIG_PATH + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(cfg, f, indent=2, sort_keys=True)
+        f.write("\n")
+    os.replace(tmp, CONFIG_PATH)
+
+
+def current_level() -> int:
+    try:
+        level = int(load_config().get("level", DEFAULT_LEVEL))
+    except (TypeError, ValueError):
+        level = DEFAULT_LEVEL
+    return max(MIN_LEVEL, min(MAX_LEVEL, level))
+
+
+# --- health ------------------------------------------------------------------
+
+def is_failing(active: str, sub: str, restarts: int, uptime: float) -> bool:
+    """True if the noise isn't playing and isn't about to.
+
+    systemd retries a crashing service every RestartSec forever, so it never
+    reaches "failed" by itself; repeated restarts are what show a problem.
+    One crash followed by a steady run is not a failure.
+    """
+    if active == "failed":
+        return True
+    if restarts >= FAILING_RESTARTS:
+        return sub == "auto-restart" or uptime < STEADY_AFTER_SECONDS
+    return False
+
+
+def last_error() -> str:
+    """The most useful recent line the service printed, for the widget."""
+    res = subprocess.run(
+        ["journalctl", "--user", "_SYSTEMD_USER_UNIT=" + UNIT, "-n", "15", "-o", "cat", "--no-pager"],
+        capture_output=True, text=True)
+    # ffmpeg's "[out#0/s16le @ 0x…] … Broken pipe" lines only say that the
+    # player went away, which is a consequence, not the cause.
+    lines = [l.strip() for l in res.stdout.splitlines()
+             if l.strip() and not re.match(r"\[\S+ @ 0x[0-9a-f]+\]|Last message repeated", l.strip())]
+    for line in reversed(lines):  # newest first
+        if re.search(r"error|not found|failed|no such|denied|missing", line, re.I):
+            return line
+    return lines[-1] if lines else "keeps restarting"
+
+
+# --- commands ---------------------------------------------------------------
+
+def cmd_status() -> int:
+    enabled = systemctl("is-enabled", UNIT).stdout.strip() == "enabled"
+    props = dict(line.split("=", 1) for line in systemctl(
+        "show", "-p", "ActiveState,SubState,NRestarts,ExecMainStartTimestampMonotonic", UNIT
+    ).stdout.splitlines() if "=" in line)
+    active = props.get("ActiveState", "inactive")
+    restarts = int(props.get("NRestarts") or 0)
+    started = int(props.get("ExecMainStartTimestampMonotonic") or 0)
+    uptime = (time.clock_gettime(time.CLOCK_MONOTONIC) * 1e6 - started) / 1e6 if started else 0
+    failing = (enabled or active != "inactive") and is_failing(
+        active, props.get("SubState", ""), restarts, uptime)
+
+    sinks = {s.get("index"): s for s in pactl_json("list", "sinks")}
+    by_name = {s.get("name"): s for s in sinks.values()}
+    default_name = subprocess.run(["pactl", "get-default-sink"],
+                                  capture_output=True, text=True).stdout.strip()
+    default = by_name.get(default_name)
+
+    # Where the noise is actually playing right now (it should be the default).
+    playing_on = None
+    for stream in pactl_json("list", "sink-inputs"):
+        if stream.get("properties", {}).get("application.id") == APP_ID:
+            sink = sinks.get(stream.get("sink"))
+            if sink:
+                playing_on = {"name": sink.get("name"), "description": sink.get("description") or sink.get("name")}
+            break
+
+    print(json.dumps({
+        "enabled": enabled,
+        "active": active,
+        "health": "failing" if failing else "ok",
+        "error": last_error() if failing else "",
+        "level": current_level(),
+        "minLevel": MIN_LEVEL,
+        "maxLevel": MAX_LEVEL,
+        "default": {"name": default_name,
+                    "description": (default or {}).get("description") or default_name},
+        "playingOn": playing_on,
+    }))
+    return 0
+
+
+def cmd_enable() -> int:
+    # Start from a clean slate: clears a "failed" state and the restart count
+    # that the failure check looks at.
+    systemctl("reset-failed", UNIT)
+    res = systemctl("enable", "--now", UNIT)
+    sys.stderr.write(res.stderr)
+    return res.returncode
+
+
+def cmd_disable() -> int:
+    res = systemctl("disable", "--now", UNIT)
+    sys.stderr.write(res.stderr)
+    return res.returncode
+
+
+def cmd_set_level(value: str) -> int:
+    try:
+        level = int(round(float(value.rstrip("%"))))
+    except ValueError:
+        sys.stderr.write("level must be a number, e.g. 100\n")
+        return 2
+    cfg = load_config()
+    cfg["level"] = max(MIN_LEVEL, min(MAX_LEVEL, level))
+    save_config(cfg)
+    systemctl("try-restart", UNIT)  # only restarts it if it's running
+    return 0
+
+
+def cmd_run() -> int:
+    for tool in ("ffmpeg", "pw-cat"):
+        if not shutil.which(tool):
+            sys.stderr.write(f"audio-keepalive: {tool} not found\n")
+            return 1
+
+    amplitude = BASE_AMPLITUDE * current_level() / 100
+    ffmpeg = [
+        "ffmpeg", "-nostdin", "-v", "error",
+        "-f", "lavfi",
+        "-i", f"anoisesrc=color=pink:amplitude={amplitude:.7f}:sample_rate={RATE}",
+        "-ac", str(CHANNELS), "-f", "s16le", "-",
+    ]
+    props = {
+        "node.name": "audio-keepalive",
+        "media.name": "Keep-alive noise",
+        "application.name": "Audio Keep-Alive",
+        "application.id": APP_ID,
+        "application.icon-name": "audio-volume-low",
+        # No target: WirePlumber links us to the default output and moves us
+        # when the default changes. Don't let it restore a saved output or
+        # volume, which would pin us to one device or change the level.
+        "state.restore-target": "false",
+        "state.restore-props": "false",
+    }
+    spa = "{ " + " ".join(f"{k} = {json.dumps(v)}" for k, v in props.items()) + " }"
+    pwcat = [
+        "pw-cat", "--playback", "--raw",
+        "--rate", str(RATE), "--channels", str(CHANNELS), "--format", "s16",
+        "-P", spa, "-",
+    ]
+
+    noise = subprocess.Popen(ffmpeg, stdout=subprocess.PIPE)
+    player = subprocess.Popen(pwcat, stdin=noise.stdout)
+    noise.stdout.close()
+
+    def stop(*_):
+        for p in (player, noise):
+            if p.poll() is None:
+                p.terminate()
+        sys.exit(0)
+
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGINT, stop)
+
+    rc = player.wait()
+    if noise.poll() is None:
+        noise.terminate()
+    noise.wait()
+    # The player only exits on its own if something went wrong; let systemd
+    # restart us.
+    return rc or 1
+
+
+def main(argv: list) -> int:
+    usage = "usage: audio-keepalive <command> [args]\n\nCommands:" + __doc__.split("Commands:")[1]
+    if len(argv) < 2 or argv[1] in ("-h", "--help", "help"):
+        print(usage)
+        return 0 if len(argv) >= 2 else 2
+    table = {
+        "status": (cmd_status, 0),
+        "enable": (cmd_enable, 0),
+        "disable": (cmd_disable, 0),
+        "set-level": (cmd_set_level, 1),
+        "run": (cmd_run, 0),
+    }
+    cmd, args = argv[1], argv[2:]
+    if cmd not in table or len(args) != table[cmd][1]:
+        sys.stderr.write(usage)
+        return 2
+    return table[cmd][0](*args)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

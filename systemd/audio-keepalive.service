@@ -1,0 +1,19 @@
+# SPDX-FileCopyrightText: 2026 MakrisJr
+# SPDX-License-Identifier: GPL-3.0-only
+#
+# Plays faint noise to the default audio output, following it when it
+# changes. Managed by `audio-keepalive enable/disable` (or the widget).
+
+[Unit]
+Description=Keep the default audio output awake with faint noise
+After=pipewire.service wireplumber.service
+Requires=pipewire.service
+
+[Service]
+ExecStart=%h/.local/bin/audio-keepalive run
+Restart=on-failure
+RestartSec=5
+Nice=5
+
+[Install]
+WantedBy=pipewire.service
